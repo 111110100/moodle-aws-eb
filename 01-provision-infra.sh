@@ -51,6 +51,15 @@ VPC_ID="${VPC_ID:-}"
 EC2_SUBNET_IDS="${EC2_SUBNET_IDS:-}"
 DB_SUBNET_IDS="${DB_SUBNET_IDS:-}"
 ALB_SUBNET_IDS="${ALB_SUBNET_IDS:-}"
+VPC_NAME="${VPC_NAME:-}"
+VPC_CIDR="${VPC_CIDR:-}"
+VPC_PUB_CIDR_1="${VPC_PUB_CIDR_1:-}"
+VPC_PUB_CIDR_2="${VPC_PUB_CIDR_2:-}"
+VPC_DB_CIDR_1="${VPC_DB_CIDR_1:-}"
+VPC_DB_CIDR_2="${VPC_DB_CIDR_2:-}"
+VPC_AZS="${VPC_AZS:-}"
+ASSOCIATE_PUBLIC_IP="${ASSOCIATE_PUBLIC_IP:-true}"
+USE_DEFAULT_VPC=0
 KMS_KEY_ID="${KMS_KEY_ID:-}"
 GITHUB_REPO="${GITHUB_REPO:-}"
 GITHUB_ENV="${GITHUB_ENV:-}"
@@ -83,10 +92,14 @@ Options:
   --branch BRANCH                Git branch for OIDC trust (default: MOODLE_502_STABLE)
   --github-repo OWNER/REPO       GitHub repo for OIDC deploy role (recommended)
   --github-env NAME              Optional GitHub Environment for OIDC sub lock
-  --vpc-id VPC_ID                Target VPC (defaults to account default VPC with warning)
-  --ec2-subnet-ids ID1,ID2       Comma-separated EC2 subnets (private recommended)
-  --db-subnet-ids ID1,ID2        Comma-separated Aurora/Redis/EFS subnets (private recommended)
-  --alb-subnet-ids ID1,ID2       Comma-separated public ALB subnets
+  --vpc-id VPC_ID                Reuse an existing VPC instead of creating a custom VPC
+  --vpc-name NAME                Custom VPC Name tag (default: moodle-<env-slug>-vpc)
+  --vpc-cidr CIDR                CIDR for created VPC (default: 10.42.0.0/16 non-prod, 10.43.0.0/16 prod)
+  --use-default-vpc              Use the account default VPC instead of creating a custom VPC
+  --ec2-subnet-ids ID1,ID2       Comma-separated EC2 subnets (defaults to created public subnets)
+  --db-subnet-ids ID1,ID2        Comma-separated Aurora/Redis/EFS subnets (defaults to isolated data subnets)
+  --alb-subnet-ids ID1,ID2       Comma-separated public ALB subnets (defaults to created public subnets)
+  --associate-public-ip BOOL     Assign public IPv4 to EB EC2 instances: true|false (default: true)
   --kms-key-id ARN_OR_ID         Optional customer-managed KMS key for encryption at rest
   --mtls-ca-file PATH            Custom CA PEM for Cloudflare Authenticated Origin Pulls (ALB mTLS)
   --origin-header-secrets S1,S2  Up to 3 comma-separated secret values for ALB header stopgap
@@ -110,7 +123,7 @@ Options:
   -h, --help                     Show this help
 
 Available steps:
-  iam,oidc,s3,security-groups,efs,redis,aurora,acm,cf-prefix,ses,eb,network-bind,alb-lock,ssm,state
+  vpc,iam,oidc,s3,security-groups,efs,redis,aurora,acm,cf-prefix,ses,eb,network-bind,alb-lock,ssm,state
 EOF
 }
 
@@ -127,6 +140,10 @@ while [[ $# -gt 0 ]]; do
         --github-repo) GITHUB_REPO="$2"; shift 2 ;;
         --github-env) GITHUB_ENV="$2"; shift 2 ;;
         --vpc-id) VPC_ID="$2"; shift 2 ;;
+        --vpc-name) VPC_NAME="$2"; shift 2 ;;
+        --vpc-cidr) VPC_CIDR="$2"; shift 2 ;;
+        --use-default-vpc) USE_DEFAULT_VPC=1; shift ;;
+        --associate-public-ip) ASSOCIATE_PUBLIC_IP="$2"; shift 2 ;;
         --ec2-subnet-ids) EC2_SUBNET_IDS="$2"; shift 2 ;;
         --db-subnet-ids) DB_SUBNET_IDS="$2"; shift 2 ;;
         --alb-subnet-ids) ALB_SUBNET_IDS="$2"; shift 2 ;;
@@ -223,6 +240,7 @@ fi
 [[ "$DB_REQUIRE_TLS" == "ON" || "$DB_REQUIRE_TLS" == "OFF" ]] || die "--db-require-tls must be ON or OFF"
 [[ "$BACKUP_RETENTION_DAYS" -ge 1 && "$BACKUP_RETENTION_DAYS" -le 35 ]] || die "--backup-retention must be 1..35"
 [[ "$DOMAIN_NAME" =~ ^[A-Za-z0-9.-]+$ ]] || die "Invalid DOMAIN_NAME: $DOMAIN_NAME"
+[[ "$ASSOCIATE_PUBLIC_IP" == "true" || "$ASSOCIATE_PUBLIC_IP" == "false" ]] || die "--associate-public-ip must be true or false"
 
 # Guard against accidental production changes
 if [[ "${ENV_NAME,,}" == *prod* && "$ALLOW_PROD" -ne 1 ]]; then
@@ -261,6 +279,37 @@ TRUST_STORE_NAME="${TRUST_STORE_NAME:-moodle-${ENV_SLUG}-cf-mtls}"
 CF_PL_V4_NAME="${CF_PL_V4_NAME:-cloudflare-ipv4-${ENV_SLUG}}"
 CF_PL_V6_NAME="${CF_PL_V6_NAME:-cloudflare-ipv6-${ENV_SLUG}}"
 STATE_FILE="${STATE_DIR}/${ENV_SLUG}.env"
+VPC_NAME="${VPC_NAME:-moodle-${ENV_SLUG}-vpc}"
+VPC_MANAGED_BY="01-provision-infra.sh"
+if [[ -z "$VPC_CIDR" ]]; then
+    if [[ "${ENV_NAME,,}" == *prod* ]]; then
+        VPC_CIDR="10.43.0.0/16"
+    else
+        VPC_CIDR="10.42.0.0/16"
+    fi
+fi
+if [[ "$USE_DEFAULT_VPC" -eq 0 && -z "$VPC_ID" ]]; then
+    if [[ -z "$VPC_PUB_CIDR_1" || -z "$VPC_PUB_CIDR_2" || -z "$VPC_DB_CIDR_1" || -z "$VPC_DB_CIDR_2" ]]; then
+        _derived_cidrs="$(python3 - "$VPC_CIDR" <<'PY'
+import ipaddress, sys
+net = ipaddress.IPv4Network(sys.argv[1], strict=True)
+if net.prefixlen > 22:
+    sys.exit(f"VPC_CIDR {net} is too small; need /22 or larger (e.g. /16).")
+if net.prefixlen == 16:
+    b = str(net.network_address).split(".")
+    print(f"{b[0]}.{b[1]}.1.0/24 {b[0]}.{b[1]}.2.0/24 {b[0]}.{b[1]}.11.0/24 {b[0]}.{b[1]}.12.0/24")
+else:
+    subs = list(net.subnets(new_prefix=24))
+    print(f"{subs[0]} {subs[1]} {subs[2]} {subs[3]}")
+PY
+        )" || die "Invalid VPC_CIDR '$VPC_CIDR'"
+        read -r _p1 _p2 _d1 _d2 <<< "$_derived_cidrs"
+        VPC_PUB_CIDR_1="${VPC_PUB_CIDR_1:-$_p1}"
+        VPC_PUB_CIDR_2="${VPC_PUB_CIDR_2:-$_p2}"
+        VPC_DB_CIDR_1="${VPC_DB_CIDR_1:-$_d1}"
+        VPC_DB_CIDR_2="${VPC_DB_CIDR_2:-$_d2}"
+    fi
+fi
 
 # Verify AWS credentials
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -282,6 +331,11 @@ EB_DEPLOY_BUCKET="elasticbeanstalk-${REGION}-${ACCOUNT_ID}"
 # State variables resolved across steps
 OIDC_ROLE_ARN=""
 EFS_ID=""
+IGW_ID=""
+PUB_RT_ID=""
+DATA_RT_ID=""
+S3_VPCE_ID=""
+DB_SUBNET_LIST=""
 REDIS_HOST=""
 DB_HOST=""
 CERT_ARN=""
@@ -315,45 +369,239 @@ if [[ -z "$REDIS_AUTH_TOKEN" ]]; then
     NEW_REDIS_AUTH=1
 fi
 
-# Resolve VPC and subnets safely
-resolve_network() {
+# ------------------------------------------------------------------------------
+# Module 0: Least-Cost Custom VPC (no NAT Gateway, isolated data tier, S3 GW)
+# ------------------------------------------------------------------------------
+_vpc_tags_spec() {
+    local rtype="$1" name="$2"
+    printf 'ResourceType=%s,Tags=[{Key=Name,Value=%s},{Key=Application,Value=%s},{Key=Environment,Value=%s},{Key=ManagedBy,Value=%s}]' \
+        "$rtype" "$name" "$APP_NAME" "$ENV_NAME" "$VPC_MANAGED_BY"
+}
+
+_ensure_subnet() {
+    local name="$1" cidr="$2" az="$3" tier="$4" sid=""
+    sid="$(aws ec2 describe-subnets --region "$REGION" \
+        --filters "Name=vpc-id,Values=$VPC_ID" "Name=tag:Name,Values=$name" \
+        --query "Subnets[0].SubnetId" --output text)"
+    if [[ -z "$sid" || "$sid" == "None" ]]; then
+        sid="$(aws ec2 create-subnet --region "$REGION" \
+            --vpc-id "$VPC_ID" --cidr-block "$cidr" --availability-zone "$az" \
+            --tag-specifications "ResourceType=subnet,Tags=[{Key=Name,Value=$name},{Key=Tier,Value=$tier},{Key=Application,Value=$APP_NAME},{Key=Environment,Value=$ENV_NAME},{Key=ManagedBy,Value=$VPC_MANAGED_BY}]" \
+            --query "Subnet.SubnetId" --output text)"
+        log "Created $tier subnet: $name ($sid, $cidr,$az)" >&2
+    fi
+    aws ec2 modify-subnet-attribute --region "$REGION" \
+        --subnet-id "$sid" --no-map-public-ip-on-launch >>"$LOG_FILE"
+    printf '%s\n' "$sid"
+}
+
+_ensure_rt() {
+    local name="$1" rtid=""
+    rtid="$(aws ec2 describe-route-tables --region "$REGION" \
+        --filters "Name=vpc-id,Values=$VPC_ID" "Name=tag:Name,Values=$name" \
+        --query "RouteTables[0].RouteTableId" --output text)"
+    if [[ -z "$rtid" \vert{}\vert{} "$rtid" == "None" ]]; then
+        rtid="$(aws ec2 create-route-table --region "$REGION" \
+            --vpc-id "$VPC_ID" --tag-specifications "$(_vpc_tags_spec route-table "$name")" \
+            --query "RouteTable.RouteTableId" --output text)"
+        log "Created route table: $name ($rtid)" >&2
+    fi
+    printf '%s\n' "$rtid"
+}
+
+_ensure_rt_assoc() {
+    local rtid="$1" sid="$2" existing_rt="" assoc_id=""
+    existing_rt="$(aws ec2 describe-route-tables --region "$REGION" \
+        --filters "Name=association.subnet-id,Values=$sid" \
+        --query "RouteTables[0].RouteTableId" --output text)"
+    if [[ "$existing_rt" == "$rtid" ]]; then
+        return 0
+    elif [[ -n "$existing_rt" && "$existing_rt" != "None" ]]; then
+        assoc_id="$(aws ec2 describe-route-tables --region "$REGION" \
+            --route-table-ids "$existing_rt" \
+            --query "RouteTables[0].Associations[?SubnetId=='$sid'].RouteTableAssociationId | [0]" \
+            --output text)"
+        aws ec2 replace-route-table-association --region "$REGION" \
+            --association-id "$assoc_id" --route-table-id "$rtid" >>"$LOG_FILE"
+    else
+        aws ec2 associate-route-table --region "$REGION" \
+            --route-table-id "$rtid" --subnet-id "$sid" >>"$LOG_FILE"
+    fi
+}
+
+step_vpc() {
+    log "0. Ensuring VPC & network layout..."
     if [[ "$DRY_RUN" -eq 1 ]]; then
         VPC_ID="${VPC_ID:-vpc-dryrun}"
-        VPC_CIDR="172.31.0.0/16"
-        ALL_SUBNET_IDS="subnet-dryrun-a subnet-dryrun-b"
+        IGW_ID="igw-dryrun"
+        PUB_RT_ID="rtb-pub-dryrun"
+        DATA_RT_ID="rtb-data-dryrun"
+        S3_VPCE_ID="vpce-s3-dryrun"
+        EC2_SUBNET_IDS="${EC2_SUBNET_IDS:-subnet-pub-dryrun-a,subnet-pub-dryrun-b}"
+        ALB_SUBNET_IDS="${ALB_SUBNET_IDS:-$EC2_SUBNET_IDS}"
+        DB_SUBNET_IDS="${DB_SUBNET_IDS:-subnet-db-dryrun-a,subnet-db-dryrun-b}"
+        DB_SUBNET_LIST="${DB_SUBNET_IDS//,/ }"
+        VPC_AZS="${REGION}a,${REGION}b"
         return 0
     fi
-
-    if [[ -z "$VPC_ID" ]]; then
-        VPC_ID="$(aws ec2 describe-vpcs \
-            --filters "Name=isDefault,Values=true" \
-            --region "$REGION" \
-            --query "Vpcs[0].VpcId" \
-            --output text)"
-        [[ -n "$VPC_ID" && "$VPC_ID" != "None" ]] || die "No default VPC found; pass --vpc-id."
-        warn "Using default VPC ($VPC_ID). For strict isolation, pass --vpc-id plus private --db-subnet-ids/--ec2-subnet-ids."
+    if [[ "$USE_DEFAULT_VPC" -eq 1 || -n "$VPC_ID" ]]; then
+        load_vpc_ids
+        return 0
     fi
-
-    VPC_CIDR="$(aws ec2 describe-vpcs \
-        --vpc-ids "$VPC_ID" \
-        --region "$REGION" \
-        --query "Vpcs[0].CidrBlock" \
-        --output text)"
-
-    # Ensure DNS support/hostnames are active for EFS/RDS/ElastiCache resolution
+    VPC_ID="$(aws ec2 describe-vpcs --region "$REGION" \
+        --filters "Name=tag:Name,Values=$VPC_NAME" "Name=tag:ManagedBy,Values=$VPC_MANAGED_BY" "Name=state,Values=available" \
+        --query "Vpcs[0].VpcId" --output text)"
+    if [[ -z "$VPC_ID" || "$VPC_ID" == "None" ]]; then
+        VPC_ID="$(aws ec2 create-vpc --region "$REGION" --cidr-block "$VPC_CIDR" \
+            --tag-specifications "$(_vpc_tags_spec vpc "$VPC_NAME")" \
+            --query "Vpc.VpcId" --output text)"
+        log "Created custom VPC: $VPC_NAME ($VPC_ID, $VPC_CIDR)"
+    else
+        log "Reusing custom VPC: $VPC_NAME ($VPC_ID)"
+    fi
+    # AWS requires enableDnsSupport and enableDnsHostnames in separate calls
     aws ec2 modify-vpc-attribute --vpc-id "$VPC_ID" --region "$REGION" --enable-dns-support '{"Value":true}'
     aws ec2 modify-vpc-attribute --vpc-id "$VPC_ID" --region "$REGION" --enable-dns-hostnames '{"Value":true}'
-
-    if [[ -n "$DB_SUBNET_IDS" ]]; then
-        DB_SUBNET_LIST="${DB_SUBNET_IDS//,/ }"
-    else
-        DB_SUBNET_LIST="$(aws ec2 describe-subnets \
-            --filters "Name=vpc-id,Values=$VPC_ID" \
-            --region "$REGION" \
-            --query "Subnets[*].SubnetId" \
-            --output text)"
+    local az_out az1 az2
+    az_out="$(aws ec2 describe-availability-zones --region "$REGION" \
+        --filters "Name=state,Values=available" "Name=zone-type,Values=availability-zone" \
+        --query "sort_by(AvailabilityZones,&ZoneName)[0:2].ZoneName" --output text)"
+    read -r az1 az2 <<< "$az_out"
+    [[ -n "${az1:-}" && -n "${az2:-}" ]] || die "Could not resolve 2 AZs in $REGION."
+    VPC_AZS="${az1},${az2}"
+    IGW_ID="$(aws ec2 describe-internet-gateways --region "$REGION" \
+        --filters "Name=attachment.vpc-id,Values=$VPC_ID" \
+        --query "InternetGateways[0].InternetGatewayId" --output text)"
+    if [[ -z "$IGW_ID" || "$IGW_ID" == "None" ]]; then
+        IGW_ID="$(aws ec2 create-internet-gateway --region "$REGION" \
+            --tag-specifications "$(_vpc_tags_spec internet-gateway "${VPC_NAME}-igw")" \
+            --query "InternetGateway.InternetGatewayId" --output text)"
+        aws ec2 attach-internet-gateway --region "$REGION" \
+            --internet-gateway-id "$IGW_ID" --vpc-id "$VPC_ID"
+        log "Created & attached IGW: $IGW_ID"
     fi
-    [[ -n "$DB_SUBNET_LIST" && "$DB_SUBNET_LIST" != "None" ]] || die "No subnets resolved for VPC $VPC_ID."
+    local pub1 pub2 db1 db2
+    pub1="$(_ensure_subnet "${VPC_NAME}-pub-${az1}"  "$VPC_PUB_CIDR_1" "$az1" "public")"
+    pub2="$(_ensure_subnet "${VPC_NAME}-pub-${az2}"  "$VPC_PUB_CIDR_2" "$az2" "public")"
+    db1="$(_ensure_subnet  "${VPC_NAME}-data-${az1}" "$VPC_DB_CIDR_1"  "$az1" "data")"
+    db2="$(_ensure_subnet  "${VPC_NAME}-data-${az2}" "$VPC_DB_CIDR_2"  "$az2" "data")"
+    PUB_RT_ID="$(_ensure_rt "${VPC_NAME}-pub-rt")"
+    DATA_RT_ID="$(_ensure_rt "${VPC_NAME}-data-rt")"
+    local has_igw_route
+    has_igw_route="$(aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$PUB_RT_ID" \
+        --query "RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0'].GatewayId | [0]" --output text)"
+    if [[ "$has_igw_route" != "$IGW_ID" ]]; then
+        if [[ -n "$has_igw_route" && "$has_igw_route" != "None" ]]; then
+            aws ec2 replace-route --region "$REGION" --route-table-id "$PUB_RT_ID" \
+                --destination-cidr-block "0.0.0.0/0" --gateway-id "$IGW_ID" >>"$LOG_FILE"
+        else
+            aws ec2 create-route --region "$REGION" --route-table-id "$PUB_RT_ID" \
+                --destination-cidr-block "0.0.0.0/0" --gateway-id "$IGW_ID" >>"$LOG_FILE"
+        fi
+    fi
+    _ensure_rt_assoc "$PUB_RT_ID"  "$pub1"
+    _ensure_rt_assoc "$PUB_RT_ID"  "$pub2"
+    _ensure_rt_assoc "$DATA_RT_ID" "$db1"
+    _ensure_rt_assoc "$DATA_RT_ID" "$db2"
+    # Free S3 Gateway endpoint on both route tables (no NAT Gateway, no paid Interface endpoints)
+    S3_VPCE_ID="$(aws ec2 describe-vpc-endpoints --region "$REGION" \
+        --filters "Name=vpc-id,Values=$VPC_ID" "Name=service-name,Values=com.amazonaws.${REGION}.s3" "Name=vpc-endpoint-type,Values=Gateway" \
+        --query "VpcEndpoints[0].VpcEndpointId" --output text)"
+    if [[ -z "$S3_VPCE_ID" || "$S3_VPCE_ID" == "None" ]]; then
+        S3_VPCE_ID="$(aws ec2 create-vpc-endpoint --region "$REGION" \
+            --vpc-id "$VPC_ID" --vpc-endpoint-type Gateway \
+            --service-name "com.amazonaws.${REGION}.s3" \
+            --route-table-ids "$PUB_RT_ID" "$DATA_RT_ID" \
+            --tag-specifications "$(_vpc_tags_spec vpc-endpoint "${VPC_NAME}-s3-gw")" \
+            --query "VpcEndpoint.VpcEndpointId" --output text)"
+        log "Created S3 Gateway VPC endpoint: $S3_VPCE_ID"
+    else
+        local rtid attached
+        for rtid in "$PUB_RT_ID" "$DATA_RT_ID"; do
+            attached="$(aws ec2 describe-vpc-endpoints --region "$REGION" --vpc-endpoint-ids "$S3_VPCE_ID" \
+                --query "VpcEndpoints[0].RouteTableIds[?@=='$rtid'] | [0]" --output text)"
+            if [[ -z "$attached" || "$attached" == "None" ]]; then
+                aws ec2 modify-vpc-endpoint --region "$REGION" \
+                    --vpc-endpoint-id "$S3_VPCE_ID" --add-route-table-ids "$rtid" >>"$LOG_FILE"
+            fi
+        done
+    fi
+    EC2_SUBNET_IDS="${EC2_SUBNET_IDS:-${pub1},${pub2}}"
+    ALB_SUBNET_IDS="${ALB_SUBNET_IDS:-${pub1},${pub2}}"
+    DB_SUBNET_IDS="${DB_SUBNET_IDS:-${db1},${db2}}"
+    DB_SUBNET_LIST="${DB_SUBNET_IDS//,/ }"
+}
+
+load_vpc_ids() {
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        VPC_ID="${VPC_ID:-vpc-dryrun}"
+        EC2_SUBNET_IDS="${EC2_SUBNET_IDS:-subnet-pub-dryrun-a,subnet-pub-dryrun-b}"
+        ALB_SUBNET_IDS="${ALB_SUBNET_IDS:-$EC2_SUBNET_IDS}"
+        DB_SUBNET_IDS="${DB_SUBNET_IDS:-subnet-db-dryrun-a,subnet-db-dryrun-b}"
+        DB_SUBNET_LIST="${DB_SUBNET_IDS//,/ }"
+        return 0
+    fi
+    if [[ -z "$VPC_ID" ]]; then
+        if [[ "$USE_DEFAULT_VPC" -eq 1 ]]; then
+            VPC_ID="$(aws ec2 describe-vpcs --region "$REGION" \
+                --filters "Name=isDefault,Values=true" --query "Vpcs[0].VpcId" --output text)"
+            [[ -n "$VPC_ID" && "$VPC_ID" != "None" ]] || die "No default VPC found; omit --use-default-vpc or pass --vpc-id."
+            warn "Using default VPC ($VPC_ID) per --use-default-vpc."
+        else
+            VPC_ID="$(aws ec2 describe-vpcs --region "$REGION" \
+                --filters "Name=tag:Name,Values=$VPC_NAME" "Name=tag:ManagedBy,Values=$VPC_MANAGED_BY" "Name=state,Values=available" \
+                --query "Vpcs[0].VpcId" --output text)"
+            [[ -n "$VPC_ID" && "$VPC_ID" != "None" ]] || die "VPC '$VPC_NAME' not found. Run step 'vpc' first or pass --vpc-id / --use-default-vpc."
+        fi
+    fi
+    VPC_CIDR="$(aws ec2 describe-vpcs --vpc-ids "$VPC_ID" --region "$REGION" \
+        --query "Vpcs[0].CidrBlock" --output text)"
+    aws ec2 modify-vpc-attribute --vpc-id "$VPC_ID" --region "$REGION" --enable-dns-support '{"Value":true}'
+    aws ec2 modify-vpc-attribute --vpc-id "$VPC_ID" --region "$REGION" --enable-dns-hostnames '{"Value":true}'
+    if [[ -z "$EC2_SUBNET_IDS" ]]; then
+        EC2_SUBNET_IDS="$(aws ec2 describe-subnets --region "$REGION" \
+            --filters "Name=vpc-id,Values=$VPC_ID" "Name=tag:Tier,Values=public" \
+            --query "sort_by(Subnets,&AvailabilityZone)[].SubnetId" --output text | tr '\t' ',')"
+    fi
+    if [[ -z "$DB_SUBNET_IDS" ]]; then
+        DB_SUBNET_IDS="$(aws ec2 describe-subnets --region "$REGION" \
+            --filters "Name=vpc-id,Values=$VPC_ID" "Name=tag:Tier,Values=data" \
+            --query "sort_by(Subnets,&AvailabilityZone)[].SubnetId" --output text | tr '\t' ',')"
+        if [[ -z "$DB_SUBNET_IDS" || "$DB_SUBNET_IDS" == "None" ]]; then
+            DB_SUBNET_IDS="$(aws ec2 describe-subnets --region "$REGION" \
+                --filters "Name=vpc-id,Values=$VPC_ID" \
+                --query "sort_by(Subnets,&AvailabilityZone)[].SubnetId" --output text | tr '\t' ',')"
+        fi
+    fi
+    ALB_SUBNET_IDS="${ALB_SUBNET_IDS:-$EC2_SUBNET_IDS}"
+    [[ "$EC2_SUBNET_IDS" == "None" ]] && EC2_SUBNET_IDS=""
+    [[ "$ALB_SUBNET_IDS" == "None" ]] && ALB_SUBNET_IDS=""
+    [[ -n "$DB_SUBNET_IDS" && "$DB_SUBNET_IDS" != "None" ]] || die "No subnets resolved for VPC $VPC_ID."
+    DB_SUBNET_LIST="${DB_SUBNET_IDS//,/ }"
+    if [[ -z "$IGW_ID" ]]; then
+        IGW_ID="$(aws ec2 describe-internet-gateways --region "$REGION" \
+            --filters "Name=attachment.vpc-id,Values=$VPC_ID" \
+            --query "InternetGateways[0].InternetGatewayId" --output text)"
+        [[ "$IGW_ID" == "None" ]] && IGW_ID=""
+    fi
+    if [[ -z "$PUB_RT_ID" ]]; then
+        PUB_RT_ID="$(aws ec2 describe-route-tables --region "$REGION" \
+            --filters "Name=vpc-id,Values=$VPC_ID" "Name=tag:Name,Values=${VPC_NAME}-pub-rt" \
+            --query "RouteTables[0].RouteTableId" --output text)"
+        [[ "$PUB_RT_ID" == "None" ]] && PUB_RT_ID=""
+    fi
+    if [[ -z "$DATA_RT_ID" ]]; then
+        DATA_RT_ID="$(aws ec2 describe-route-tables --region "$REGION" \
+            --filters "Name=vpc-id,Values=$VPC_ID" "Name=tag:Name,Values=${VPC_NAME}-data-rt" \
+            --query "RouteTables[0].RouteTableId" --output text)"
+        [[ "$DATA_RT_ID" == "None" ]] && DATA_RT_ID=""
+    fi
+    if [[ -z "$S3_VPCE_ID" ]]; then
+        S3_VPCE_ID="$(aws ec2 describe-vpc-endpoints --region "$REGION" \
+            --filters "Name=vpc-id,Values=$VPC_ID" "Name=service-name,Values=com.amazonaws.${REGION}.s3" "Name=vpc-endpoint-type,Values=Gateway" \
+            --query "VpcEndpoints[0].VpcEndpointId" --output text)"
+        [[ "$S3_VPCE_ID" == "None" ]] && S3_VPCE_ID=""
+    fi
 }
 
 ensure_sg() {
@@ -675,6 +923,7 @@ PY
 # Module 4: Dedicated Security Groups (no mutation of VPC default SG!)
 # ------------------------------------------------------------------------------
 step_security_groups() {
+    [[ -n "$VPC_ID" ]] || load_vpc_ids
     log "4. Ensuring dedicated data-tier security groups in VPC $VPC_ID..."
     RDS_SG_ID="$(ensure_sg "moodle-${ENV_SLUG}-rds-sg" "Aurora MySQL SG for $ENV_NAME")"
     REDIS_SG_ID="$(ensure_sg "moodle-${ENV_SLUG}-redis-sg" "ElastiCache Redis SG for $ENV_NAME")"
@@ -686,6 +935,7 @@ step_security_groups() {
 # ------------------------------------------------------------------------------
 step_efs() {
     log "5. Provisioning encrypted EFS filesystem ($EFS_TOKEN)..."
+    [[ -n "$VPC_ID" && -n "$DB_SUBNET_LIST" ]] || load_vpc_ids
     if [[ "$DRY_RUN" -eq 1 ]]; then
         EFS_ID="fs-dryrun"
         return 0
@@ -752,6 +1002,7 @@ step_efs() {
 # ------------------------------------------------------------------------------
 step_redis() {
     log "6. Provisioning ElastiCache Redis HA replication group ($REDIS_ID)..."
+    [[ -n "$VPC_ID" && -n "$DB_SUBNET_LIST" ]] || load_vpc_ids
     [[ -n "$REDIS_SG_ID" ]] || REDIS_SG_ID="$(ensure_sg "moodle-${ENV_SLUG}-redis-sg" "ElastiCache Redis SG for $ENV_NAME")"
 
     if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -819,6 +1070,7 @@ step_redis() {
 # ------------------------------------------------------------------------------
 step_aurora() {
     log "7. Provisioning Aurora Serverless v2 MySQL 8.4 ($DB_CLUSTER_ID)..."
+    [[ -n "$VPC_ID" && -n "$DB_SUBNET_LIST" ]] || load_vpc_ids
     [[ -n "$RDS_SG_ID" ]] || RDS_SG_ID="$(ensure_sg "moodle-${ENV_SLUG}-rds-sg" "Aurora MySQL SG for $ENV_NAME")"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -1140,6 +1392,7 @@ EOF
 # ------------------------------------------------------------------------------
 step_eb() {
     log "11. Provisioning Elastic Beanstalk ($APP_NAME / $ENV_NAME)..."
+    [[ -n "$VPC_ID" && ( "$USE_DEFAULT_VPC" -eq 1 || -n "$EC2_SUBNET_IDS" ) ]] || load_vpc_ids
 
     if [[ "$DRY_RUN" -eq 0 ]]; then
         aws elasticbeanstalk create-application \
@@ -1201,6 +1454,7 @@ PY
     VPC_ID="$VPC_ID" \
     EC2_SUBNET_IDS="$EC2_SUBNET_IDS" \
     ALB_SUBNET_IDS="$ALB_SUBNET_IDS" \
+    ASSOCIATE_PUBLIC_IP="$ASSOCIATE_PUBLIC_IP" \
     DB_HOST="$DB_HOST" \
     DB_NAME="$DB_NAME" \
     DB_USERNAME="$DB_USERNAME" \
@@ -1260,11 +1514,12 @@ if os.environ.get("EC2_SUBNET_IDS") and os.environ.get("VPC_ID"):
     opts.extend([
         opt("aws:ec2:vpc", "VPCId", os.environ["VPC_ID"]),
         opt("aws:ec2:vpc", "Subnets", os.environ["EC2_SUBNET_IDS"]),
+        opt("aws:ec2:vpc", "AssociatePublicIpAddress", os.environ["ASSOCIATE_PUBLIC_IP"]),
     ])
 if os.environ.get("ALB_SUBNET_IDS"):
     opts.extend([
         opt("aws:ec2:vpc", "ELBSubnets", os.environ["ALB_SUBNET_IDS"]),
-        opt("aws:ec2:vpc", "ELBScheme", "internet-facing"),
+        opt("aws:ec2:vpc", "ELBScheme", "public"),
     ])
 
 env_vars = {
@@ -1355,6 +1610,7 @@ step_network_bind() {
         return 0
     fi
 
+    [[ -n "$VPC_ID" ]] || load_vpc_ids
     discover_eb_sgs
     [[ -n "$RDS_SG_ID" ]] || RDS_SG_ID="$(ensure_sg "moodle-${ENV_SLUG}-rds-sg" "Aurora MySQL SG for $ENV_NAME")"
     [[ -n "$REDIS_SG_ID" ]] || REDIS_SG_ID="$(ensure_sg "moodle-${ENV_SLUG}-redis-sg" "ElastiCache Redis SG for $ENV_NAME")"
@@ -1368,6 +1624,12 @@ step_network_bind() {
             --protocol tcp --port 443 \
             --source-group "$EB_ALB_SG_ID" 2>>"$LOG_FILE" || true
     fi
+
+    # Ensure zero public ingress on EC2 SG (outbound-only public IPv4; SSM for shell)
+    for pub_port in 22 80 443; do
+        aws ec2 revoke-security-group-ingress --region "$REGION" --group-id "$EB_EC2_SG_ID" --protocol tcp --port "$pub_port" --cidr 0.0.0.0/0 2>>"$LOG_FILE" || true
+        aws ec2 revoke-security-group-ingress --region "$REGION" --group-id "$EB_EC2_SG_ID" --protocol tcp --port "$pub_port" --cidr ::/0 2>>"$LOG_FILE" || true
+    done
 
     # Data tier strictly from EB EC2 SG (no VPC-wide CIDRs!)
     aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$RDS_SG_ID" --protocol tcp --port 3306 --source-group "$EB_EC2_SG_ID" 2>>"$LOG_FILE" || true
@@ -1583,6 +1845,18 @@ ENV_SLUG="${ENV_SLUG}"
 DOMAIN_NAME="${DOMAIN_NAME}"
 WWWROOT="${WWWROOT}"
 MOODLE_BRANCH="${MOODLE_BRANCH}"
+VPC_ID="${VPC_ID}"
+VPC_NAME="${VPC_NAME}"
+VPC_CIDR="${VPC_CIDR}"
+VPC_AZS="${VPC_AZS}"
+IGW_ID="${IGW_ID}"
+PUB_RT_ID="${PUB_RT_ID}"
+DATA_RT_ID="${DATA_RT_ID}"
+S3_VPCE_ID="${S3_VPCE_ID}"
+EC2_SUBNET_IDS="${EC2_SUBNET_IDS}"
+ALB_SUBNET_IDS="${ALB_SUBNET_IDS}"
+DB_SUBNET_IDS="${DB_SUBNET_IDS}"
+ASSOCIATE_PUBLIC_IP="${ASSOCIATE_PUBLIC_IP}"
 S3_BUCKET_NAME="${S3_BUCKET_NAME}"
 EFS_ID="${EFS_ID}"
 DB_CLUSTER_ID="${DB_CLUSTER_ID}"
@@ -1616,6 +1890,8 @@ EOF
     echo "======================================================================"
     echo "State file:          $STATE_FILE"
     echo "Domain / WWWROOT:    $DOMAIN_NAME -> $WWWROOT"
+    echo "VPC / CIDR:          ${VPC_ID:-<unset>} (${VPC_CIDR:-<unset>}) | S3 VPCE: ${S3_VPCE_ID:-<unset>}"
+    echo "Public/Data Subnets: ${EC2_SUBNET_IDS:-<unset>} | ${DB_SUBNET_IDS:-<unset>}"
     echo "EFS ID:              ${EFS_ID:-<unset>}"
     echo "Aurora Endpoint:     ${DB_HOST:-<unset>} (require_secure_transport=$DB_REQUIRE_TLS)"
     echo "Redis Endpoint:      ${REDIS_HOST:-<unset>}"
@@ -1634,7 +1910,7 @@ EOF
 # ------------------------------------------------------------------------------
 # Execute
 # ------------------------------------------------------------------------------
-resolve_network
+should_run "vpc"             && step_vpc
 should_run "iam"             && step_iam
 should_run "oidc"            && step_oidc
 should_run "s3"              && step_s3
