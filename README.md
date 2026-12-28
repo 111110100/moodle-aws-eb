@@ -44,7 +44,7 @@ Verify your local toolchain and inspect the planned actions without creating AWS
 
 ### 2. Provision AWS Infrastructure
 
-For full isolation, pass your target VPC and dedicated subnets (`--vpc-id`, `--ec2-subnet-ids`, `--db-subnet-ids`, `--alb-subnet-ids`) and your custom CA PEM for Cloudflare Authenticated Origin Pulls (`--mtls-ca-file`):
+All `--vpc-id` and `--*-subnet-ids` flags are **optional** (and only exist on `01-provision-infra.sh`; `02-generate-app-bundle.sh` and `03-verify-stack.sh` do not take VPC or subnet flags). If omitted, `01-provision-infra.sh` falls back to the account's default VPC and discovers subnets from it. Pass `--vpc-id` (and optionally dedicated subnet overrides) only when you want to target a specific VPC or isolate tiers across subnets, along with your custom CA PEM for Cloudflare Authenticated Origin Pulls (`--mtls-ca-file`):
 
 ```bash
 ./01-provision-infra.sh \
@@ -53,9 +53,6 @@ For full isolation, pass your target VPC and dedicated subnets (`--vpc-id`, `--e
   --github-repo <owner/repo> \
   --github-env staging \
   --vpc-id vpc-xxxxxxxx \
-  --ec2-subnet-ids subnet-priv-a,subnet-priv-b \
-  --db-subnet-ids subnet-db-a,subnet-db-b \
-  --alb-subnet-ids subnet-pub-a,subnet-pub-b \
   --enable-cf-prefix-list \
   --mtls-ca-file ./cf-aop-ca.pem \
   --store-ssm
@@ -159,7 +156,10 @@ Add `--strict` if you want warnings (`WARN`) to also return a non-zero exit code
 | `--branch BRANCH` | Git branch for OIDC trust policy (default: `MOODLE_502_STABLE`). |
 | `--github-repo OWNER/REPO` | Enables GitHub Actions OIDC provider and scoped deploy role. |
 | `--github-env NAME` | Locks the OIDC `sub` claim to a GitHub Environment. |
-| `--vpc-id`, `--*-subnet-ids` | Target VPC and subnet IDs for EC2, DB/Redis/EFS, and ALB. |
+| `--vpc-id VPC_ID` | Optional target VPC ID (defaults to the account default VPC with a warning). |
+| `--ec2-subnet-ids ID1,ID2` | Optional EC2 subnet override within `--vpc-id` (private recommended). |
+| `--db-subnet-ids ID1,ID2` | Optional Aurora/Redis/EFS subnet override (defaults to all subnets in `--vpc-id`). |
+| `--alb-subnet-ids ID1,ID2` | Optional public ALB subnet override within `--vpc-id`. |
 | `--kms-key-id ARN_OR_ID` | Optional customer-managed KMS key for S3, EFS, Aurora, Redis, and SSM. |
 | `--mtls-ca-file PATH` | Uploads custom CA PEM to S3 and enables ALB mTLS (`Mode=verify`). |
 | `--origin-header-secrets S1,S2` | Up to 3 comma-separated secret values for ALB header validation. |
@@ -186,7 +186,7 @@ Add `--strict` if you want warnings (`WARN`) to also return a non-zero exit code
 |---|---|
 | `--out DIR` | Output directory for generated repo files (default: `./app-bundle`). |
 | `--branch BRANCH` | Default target branch printed in setup instructions (default: `MOODLE_502_STABLE`). |
-| `--force` | Overwrites existing files inside `--out`. |
+| `--force` | Overwrites existing files inside `--out`. *(No VPC/subnet flags.)* |
 
 ### `03-verify-stack.sh`
 
@@ -196,7 +196,7 @@ Add `--strict` if you want warnings (`WARN`) to also return a non-zero exit code
 | `--region`, `--env`, `--domain`, `--db-cluster`, `--redis-id`, `--efs-id`, `--bucket`, `--alb-dns` | Manual overrides when not using `--state`. |
 | `--origin-header-name` / `--origin-header-secret` | Tests the valid secret-header allow path against the ALB. |
 | `--run-ssm` | Executes read-only checks on 1 EC2 node via SSM (`00-real-ip.conf`, CA bundles, `sys-test.php` absence, EFS write+`flock` as `webapp`, Redis verified TLS+AUTH+PING, Aurora `Ssl_cipher`, plaintext DB refusal). |
-| `--strict` | Exits non-zero on `WARN` in addition to `FAIL`. |
+| `--strict` | Exits non-zero on `WARN` in addition to `FAIL`. *(No VPC/subnet flags; reads VPC/state from `--state`.)* |
 
 ---
 
