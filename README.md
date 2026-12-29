@@ -99,11 +99,11 @@ AWS ALB `Mode=verify` trust stores require an X.509v3 PEM CA bundle (no blank li
 > **Note on ACM DNS validation:** On a fresh domain, `01-provision-infra.sh` requests an ACM certificate and warns you to add the validation CNAME in Cloudflare. Once the certificate status becomes `ISSUED`, re-run only the ALB lock step:
 > ```bash
 > ./01-provision-infra.sh \
-    --env MaruMoodle-Staging \
-    --mtls-ca-file ./cf-aop-ca.pem \
-    --only alb-lock
+>   --env MaruMoodle-Staging \
+>   --mtls-ca-file ./cf-aop-ca.pem \
+>   --only alb-lock
 > ```
-
+>
 > **Stopgap origin lock:** If you are not yet ready for custom-CA mTLS, use `--origin-header-secrets <random-secret>` (accepts up to 3 comma-separated values for zero-downtime rotation) instead of `--mtls-ca-file`.
 
 At completion, the script saves non-secret resource IDs to `.rebuild-state/<env-slug>.env` (mode `0600`) and prints the exact GitHub Actions repository variables to configure.
