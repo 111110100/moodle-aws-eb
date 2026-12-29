@@ -98,7 +98,10 @@ AWS ALB `Mode=verify` trust stores require an X.509v3 PEM CA bundle (no blank li
 
 > **Note on ACM DNS validation:** On a fresh domain, `01-provision-infra.sh` requests an ACM certificate and warns you to add the validation CNAME in Cloudflare. Once the certificate status becomes `ISSUED`, re-run only the ALB lock step:
 > ```bash
-> ./01-provision-infra.sh --env MaruMoodle-Staging --mtls-ca-file ./cf-aop-ca.pem --only alb-lock
+> ./01-provision-infra.sh \
+    --env MaruMoodle-Staging \
+    --mtls-ca-file ./cf-aop-ca.pem \
+    --only alb-lock
 > ```
 
 > **Stopgap origin lock:** If you are not yet ready for custom-CA mTLS, use `--origin-header-secrets <random-secret>` (accepts up to 3 comma-separated values for zero-downtime rotation) instead of `--mtls-ca-file`.
@@ -110,7 +113,9 @@ At completion, the script saves non-secret resource IDs to `.rebuild-state/<env-
 Generate the clean, secret-free repository files:
 
 ```bash
-./02-generate-app-bundle.sh --out ./app-bundle --branch MOODLE_502_STABLE
+./02-generate-app-bundle.sh \
+    --out ./app-bundle \
+    --branch MOODLE_502_STABLE
 ```
 
 *(Pass `--force` to overwrite an existing non-empty output directory.)*
@@ -136,7 +141,9 @@ Generate the clean, secret-free repository files:
 Run the full posture audit, external origin-bypass probes, and in-instance SSM checks (replacing `sys-test.php`):
 
 ```bash
-./03-verify-stack.sh --state .rebuild-state/marumoodle-staging.env --run-ssm
+./03-verify-stack.sh \
+    --state .rebuild-state/marumoodle-staging.env \
+    --run-ssm
 ```
 
 Add `--strict` if you want warnings (`WARN`) to also return a non-zero exit code.
