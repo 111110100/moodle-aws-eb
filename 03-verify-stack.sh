@@ -79,8 +79,48 @@ done
 
 if [[ -n "$STATE_FILE" ]]; then
     [[ -f "$STATE_FILE" ]] || { echo "ERROR: State file not found: $STATE_FILE" >&2; exit 1; }
-    # shellcheck disable=SC1090
-    source "$STATE_FILE"
+    case "$STATE_FILE" in
+        *.json)
+            while IFS= read -r line; do
+                key="${line%%=*}"
+                val="${line#*=}"
+                case "$key" in
+                    AWS_REGION)          AWS_REGION="${AWS_REGION:-$val}" ;;
+                    ENV_NAME)            ENV_NAME="${ENV_NAME:-$val}" ;;
+                    DOMAIN_NAME)         DOMAIN_NAME="${DOMAIN_NAME:-$val}" ;;
+                    DB_CLUSTER_ID)       DB_CLUSTER_ID="${DB_CLUSTER_ID:-$val}" ;;
+                    REDIS_ID)            REDIS_ID="${REDIS_ID:-$val}" ;;
+                    EFS_ID)              EFS_ID="${EFS_ID:-$val}" ;;
+                    S3_BUCKET_NAME)      S3_BUCKET_NAME="${S3_BUCKET_NAME:-$val}" ;;
+                    ALB_ARN)             ALB_ARN="${ALB_ARN:-$val}" ;;
+                    ALB_DNS_NAME)        ALB_DNS_NAME="${ALB_DNS_NAME:-$val}" ;;
+                    LISTENER_443_ARN)    LISTENER_443_ARN="${LISTENER_443_ARN:-$val}" ;;
+                    EB_EC2_SG_ID)        EB_EC2_SG_ID="${EB_EC2_SG_ID:-$val}" ;;
+                    EB_ALB_SG_ID)        EB_ALB_SG_ID="${EB_ALB_SG_ID:-$val}" ;;
+                    RDS_SG_ID)           RDS_SG_ID="${RDS_SG_ID:-$val}" ;;
+                    REDIS_SG_ID)         REDIS_SG_ID="${REDIS_SG_ID:-$val}" ;;
+                    EFS_SG_ID)           EFS_SG_ID="${EFS_SG_ID:-$val}" ;;
+                    ORIGIN_HEADER_NAME)  ORIGIN_HEADER_NAME="${ORIGIN_HEADER_NAME:-$val}" ;;
+                esac
+            done < <(python3 - "$STATE_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+state = data.get("state", data) if isinstance(data, dict) else {}
+if not isinstance(state, dict):
+    sys.exit("ERROR: Invalid JSON state structure")
+for k, v in state.items():
+    if isinstance(k, str) and k.isidentifier() and k.isupper() and v is not None:
+        s = str(v).replace("\r", "").replace("\n", "")
+        print(f"{k}={s}")
+PY
+)
+            ;;
+        *)
+            # shellcheck disable=SC1090
+            source "$STATE_FILE"
+            ;;
+    esac
     REGION="${AWS_REGION:-$REGION}"
 fi
 

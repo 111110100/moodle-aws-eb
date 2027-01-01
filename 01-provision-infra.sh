@@ -19,6 +19,7 @@ umask 077
 SCRIPT_NAME="$(basename "$0")"
 LOG_FILE="${LOG_FILE:-moodle_infra_provision.log}"
 STATE_DIR="${STATE_DIR:-.rebuild-state}"
+STATE_FORMAT="${STATE_FORMAT:-both}"
 TMP_DIR="$(mktemp -d)"
 
 cleanup() {
@@ -119,6 +120,7 @@ Options:
   --only s1,s2                   Run only selected steps
   --skip s1,s2                   Skip selected steps
   --allow-prod                   Required when --env matches *prod*
+  --state-format FMT             State output format: env|json|both (default: both)
   --dry-run                      Print actions without mutating AWS
   -h, --help                     Show this help
 
@@ -166,6 +168,7 @@ while [[ $# -gt 0 ]]; do
         --only) ONLY_STEPS="$2"; shift 2 ;;
         --skip) SKIP_STEPS="$2"; shift 2 ;;
         --allow-prod) ALLOW_PROD=1; shift ;;
+        --state-format) STATE_FORMAT="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: Unknown argument: $1" >&2; usage >&2; exit 1 ;;
@@ -1837,7 +1840,16 @@ step_ssm() {
 step_state() {
     mkdir -p "$STATE_DIR"
     chmod 700 "$STATE_DIR"
-    cat <<EOF > "$TMP_DIR/state.env"
+    local state_json="${STATE_DIR}/${ENV_SLUG}.json"
+    local reported_state="$STATE_FILE"
+
+    case "$STATE_FORMAT" in
+        env|json|both) ;;
+        *) die "Invalid --state-format: $STATE_FORMAT (expected env, json, or both)." ;;
+    esac
+
+    if [[ "$STATE_FORMAT" == "env" || "$STATE_FORMAT" == "both" ]]; then
+        cat <<EOF > "$TMP_DIR/state.env"
 AWS_REGION="${REGION}"
 APP_NAME="${APP_NAME}"
 ENV_NAME="${ENV_NAME}"
@@ -1880,9 +1892,45 @@ CF_PL_V6_ID="${CF_PL_V6_ID}"
 OIDC_ROLE_ARN="${OIDC_ROLE_ARN}"
 CERT_ARN="${CERT_ARN}"
 EOF
-    mv "$TMP_DIR/state.env" "$STATE_FILE"
-    chmod 600 "$STATE_FILE"
-    log "Saved non-secret infrastructure state to: $STATE_FILE"
+        mv "$TMP_DIR/state.env" "$STATE_FILE"
+        chmod 600 "$STATE_FILE"
+        log "Saved non-secret infrastructure state to: $STATE_FILE"
+    fi
+
+    if [[ "$STATE_FORMAT" == "json" || "$STATE_FORMAT" == "both" ]]; then
+        AWS_REGION="$REGION" APP_NAME="$APP_NAME" ENV_NAME="$ENV_NAME" ENV_SLUG="$ENV_SLUG" \
+        DOMAIN_NAME="$DOMAIN_NAME" WWWROOT="$WWWROOT" MOODLE_BRANCH="$MOODLE_BRANCH" \
+        S3_BUCKET_NAME="$S3_BUCKET_NAME" EFS_ID="$EFS_ID" DB_CLUSTER_ID="$DB_CLUSTER_ID" \
+        DB_INSTANCE_ID="$DB_INSTANCE_ID" DB_HOST="$DB_HOST" DB_NAME="$DB_NAME" \
+        DB_REQUIRE_TLS="$DB_REQUIRE_TLS" REDIS_ID="$REDIS_ID" REDIS_HOST="$REDIS_HOST" \
+        RDS_SG_ID="$RDS_SG_ID" REDIS_SG_ID="$REDIS_SG_ID" EFS_SG_ID="$EFS_SG_ID" \
+        EB_EC2_SG_ID="$EB_EC2_SG_ID" EB_ALB_SG_ID="$EB_ALB_SG_ID" ALB_ARN="$ALB_ARN" \
+        ALB_DNS_NAME="$ALB_DNS_NAME" LISTENER_443_ARN="$LISTENER_443_ARN" \
+        TRUST_STORE_ARN="$TRUST_STORE_ARN" CF_PL_V4_ID="$CF_PL_V4_ID" \
+        CF_PL_V6_ID="$CF_PL_V6_ID" OIDC_ROLE_ARN="$OIDC_ROLE_ARN" CERT_ARN="$CERT_ARN" \
+        python3 - <<'PY' > "$TMP_DIR/state.json"
+import datetime, json, os
+keys = [
+    "AWS_REGION", "APP_NAME", "ENV_NAME", "ENV_SLUG", "DOMAIN_NAME", "WWWROOT",
+    "MOODLE_BRANCH", "S3_BUCKET_NAME", "EFS_ID", "DB_CLUSTER_ID", "DB_INSTANCE_ID",
+    "DB_HOST", "DB_NAME", "DB_REQUIRE_TLS", "REDIS_ID", "REDIS_HOST", "RDS_SG_ID",
+    "REDIS_SG_ID", "EFS_SG_ID", "EB_EC2_SG_ID", "EB_ALB_SG_ID", "ALB_ARN",
+    "ALB_DNS_NAME", "LISTENER_443_ARN", "TRUST_STORE_ARN", "CF_PL_V4_ID",
+    "CF_PL_V6_ID", "OIDC_ROLE_ARN", "CERT_ARN",
+]
+payload = {
+    "schema_version": 1,
+    "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "state": {k: os.environ.get(k, "") for k in keys},
+}
+print(json.dumps(payload, indent=2))
+PY
+        mv "$TMP_DIR/state.json" "$state_json"
+        chmod 600 "$state_json"
+        log "Saved non-secret infrastructure state JSON to: $state_json"
+        [[ "$STATE_FORMAT" == "json" ]] && reported_state="$state_json"
+    fi
+    STATE_FILE="$reported_state"
 
     echo ""
     echo "======================================================================"
